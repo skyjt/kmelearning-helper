@@ -4,6 +4,7 @@
   const DEFAULT_RUNTIME = {
     catalogUrl: "",
     currentCourseTitle: "",
+    pendingCourse: null,
     completedCourseTitles: [],
     skippedTitles: [],
     lastTargetKey: "",
@@ -33,6 +34,7 @@
   const DEFAULTS = {
     running: false,
     autoPlay: true,
+    backgroundPlayback: true,
     recoverOnUnconfirmedEnd: true,
     enforceCourseTotalTime: true,
     skipQuestions: true,
@@ -1295,11 +1297,26 @@
     return br.width * br.height - ar.width * ar.height;
   })[0] || null);
 
-  // KME may pause a hidden video and immediately reject every attempt to resume
-  // it. A visible tab can still play while another window has keyboard focus.
+  // Only bind the primary KME video for the duration of an automatic session.
+  // A replacement player gets its own start attempt, even on the same URL.
+  let backgroundVideo = null;
+  let attemptedBackgroundPlay = new WeakMap();
+
+  function syncBackgroundVideo() {
+    const enabled = state.settings.running && state.settings.autoPlay && state.settings.backgroundPlayback;
+    const video = enabled ? primaryVideo() : null;
+    if (backgroundVideo === video) return;
+    if (backgroundVideo) {
+      backgroundVideo.dispatchEvent(new Event(`${EXT_ID}-background-off`));
+    }
+    backgroundVideo = video;
+    if (video) video.dispatchEvent(new Event(`${EXT_ID}-background-on`, { bubbles: true }));
+  }
+
   function waitingForVisibility(video) {
     return document.hidden && state.settings.running && state.settings.autoPlay &&
-      video?.isConnected && video.paused && !video.ended;
+      video?.isConnected && video.paused && !video.ended &&
+      (!state.settings.backgroundPlayback || attemptedBackgroundPlay.get(video) === video.currentSrc);
   }
 
   function showHiddenPause(video) {
@@ -1310,6 +1327,7 @@
 
   function onVisibilityChange() {
     invalidateScans();
+    if (!document.hidden) attemptedBackgroundPlay = new WeakMap();
     if (!state.settings.running || !state.settings.autoPlay) return;
     const video = primaryVideo();
     if (showHiddenPause(video) || document.hidden) return;
@@ -1417,7 +1435,10 @@
     if (!video || state.videos.has(video)) return;
     state.videos.add(video);
     applySpeed(video);
-    video.addEventListener("loadstart", () => videoSpeeds.delete(video));
+    video.addEventListener("loadstart", () => {
+      videoSpeeds.delete(video);
+      attemptedBackgroundPlay.delete(video);
+    });
     video.addEventListener("pause", () => showHiddenPause(video));
 
     video.addEventListener("ratechange", () => {
@@ -1435,6 +1456,8 @@
 
     video.addEventListener("ended", () => {
       if (!state.settings.running || !video.isConnected) return;
+      // Prism may immediately rewind and clear ended before the checkmark arrives.
+      if (document.hidden) attemptedBackgroundPlay.set(video, video.currentSrc);
       setStatus("视频已播放到结尾，等待平台完成标记");
       window.setTimeout(() => tick("video-ended"), state.settings.nextDelayMs);
     });
@@ -1444,10 +1467,12 @@
     if (!state.settings.running || !state.settings.autoPlay) return false;
     const video = primaryVideo();
     if (!video || video.ended || showHiddenPause(video)) return false;
+    syncBackgroundVideo();
     applySpeed(video);
     if (!video.paused) return true;
 
     try {
+      if (document.hidden) attemptedBackgroundPlay.set(video, video.currentSrc);
       await playVideoWithGuard(video);
       if (!state.settings.running || showHiddenPause(video)) return false;
       setStatus(`已自动播放，当前 ${rateLabel(video)}`);
@@ -1995,9 +2020,19 @@
     });
   }
 
-  async function returnToCatalog(message = "当前目录项已完成，返回课程列表") {
+  async function returnToCatalog(message = "当前目录项已完成，返回课程列表", verifyCourse = false) {
     if (!state.settings.running) return false;
-    await markCurrentCourseComplete();
+    if (verifyCourse) {
+      const title = compact(state.runtime.currentCourseTitle || textOf(document.querySelector("h1")));
+      await runtimePatch({
+        pendingCourse: { title, since: now() },
+        completedCourseTitles: (state.runtime.completedCourseTitles || []).filter((item) => compact(item) !== title),
+        currentCourseTitle: "", watchTargets: null,
+        lastCourseRequiredSeconds: 0, lastCourseLearnedSeconds: 0, lastCourseTimeCheckedAt: 0
+      });
+    } else {
+      await markCurrentCourseComplete();
+    }
     if (!state.settings.running) return false;
     const back = [...document.querySelectorAll("button, a, [role='button']")]
       .find((el) => visible(el) && !state.rootEl?.contains(el) && /^返回/.test(textOf(el)));
@@ -2217,6 +2252,21 @@
 
     await syncCatalogProgress();
 
+    const pending = state.runtime.pendingCourse;
+    if (pending) {
+      const matches = catalogRows().filter(row => compact(titleFromText(textOf(row))) === pending.title);
+      if (matches.length !== 1 || !itemComplete(matches[0])) {
+        if (now() - pending.since < 15000) {
+          setStatus("各小节已勾选，正在等待项目目录确认课程完成");
+          return;
+        }
+        await stop();
+        setStatus(`各小节已勾选，项目尚未确认《${pending.title || "当前课程"}》完成，请核对平台记录`);
+        return;
+      }
+      await runtimePatch({ pendingCourse: null });
+    }
+
     const row = nextCatalogCourse();
     if (!row) {
       await storage.set({ running: false });
@@ -2240,6 +2290,7 @@
   }
 
   async function handleContent() {
+    syncBackgroundVideo();
     const liveVideos = videos();
     liveVideos.forEach(bindVideo);
     liveVideos.forEach(applySpeed);
@@ -2261,7 +2312,6 @@
       return;
     }
 
-    if (showHiddenPause(primaryVideo())) return;
     if (currentContentComplete()) {
       const next = nextContentItem();
       if (next) {
@@ -2270,6 +2320,15 @@
         return;
       }
 
+      // KME can retain every lesson check while the project still shows an
+      // incomplete course. Missing watch targets are not a reason to loop the
+      // final video or to claim the project has awarded this course.
+      const items = contentItems();
+      if (isStudyCatalogPage() && items.length && items.every(hasCompleteIcon) &&
+          (progressLessonTitle() || (items.length > 1 && primaryVideo()?.closest(".wmy-video")))) {
+        await returnToCatalog("各小节已勾选，返回项目目录核对课程状态", true);
+        return;
+      }
       // On the progress-card player the credit label (e.g. 1 学时) need not
       // equal the combined duration of the actual lessons.
       const requirement = await courseTimeRequirement({ preferDirectoryDuration: Boolean(progressLessonTitle()) });
@@ -2282,6 +2341,7 @@
       return;
     }
 
+    if (showHiddenPause(primaryVideo())) return;
     const started = await clickStartControl();
     if (started) return;
 
@@ -2384,10 +2444,12 @@
 
   async function beginLearningSession({ catalogUrl, progress, status }) {
     state.recoveryExhaustedKey = "";
+    attemptedBackgroundPlay = new WeakMap();
     videos().forEach((video) => videoSpeeds.delete(video));
     await runtimePatch({
       catalogUrl,
       currentCourseTitle: "",
+      pendingCourse: null,
       completedCourseTitles: [],
       skippedTitles: [],
       lastTargetKey: "",
@@ -2454,6 +2516,7 @@
 
   async function stop() {
     state.settings.running = false;
+    syncBackgroundVideo();
     await storage.set({ running: false });
     setStatus("已停止");
     syncRunningUI();
@@ -2655,6 +2718,7 @@
   // Reflect the running flag without tearing down and rebuilding the whole panel on every
   // start/stop. Only the primary button label/state and the logo status dot change.
   function syncRunningUI() {
+    syncBackgroundVideo();
     const primary = document.querySelector(`.${EXT_ID}-primary`);
     if (primary) {
       primary.classList.toggle("is-running", state.settings.running);
@@ -2751,6 +2815,10 @@
     input.setAttribute(`data-${EXT_ID}-setting`, key);
     input.addEventListener("change", async () => {
       state.settings[key] = input.checked;
+      if (key === "backgroundPlayback" || key === "autoPlay") {
+        attemptedBackgroundPlay = new WeakMap();
+        syncBackgroundVideo();
+      }
       const patch = { [key]: input.checked };
       if (key === "aiQuizEnabled" && input.checked) {
         state.settings.skipQuestions = false;
@@ -2948,6 +3016,7 @@
     list.className = `${EXT_ID}-settings-list`;
     list.append(
       settingRow("自动播放", "autoPlay"),
+      settingRow("后台播放", "backgroundPlayback"),
       settingRow("未完成自动补学", "recoverOnUnconfirmedEnd"),
       settingRow("总时长达标再返回", "enforceCourseTotalTime"),
       settingRow("AI 自动答题", "aiQuizEnabled"),
@@ -3472,6 +3541,7 @@
     window.addEventListener("resize", resizeSettingsFace);
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("pageshow", onVisibilityChange);
+    syncBackgroundVideo();
     videos().forEach(bindVideo);
 
     const observer = new MutationObserver(scheduleTick);
@@ -3485,6 +3555,7 @@
     state.scanTimer = window.setInterval(() => tick("timer"), 2000);
     state.speedTimer = window.setInterval(() => {
       syncPanelForUrl();
+      syncBackgroundVideo();
       const liveVideos = videos();
       liveVideos.forEach(bindVideo);
       liveVideos.forEach(applySpeed);

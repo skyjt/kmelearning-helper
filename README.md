@@ -4,7 +4,7 @@
 
 **把「点开 → 等播完 → 返回 → 下一门」的机械重复交给浏览器，把时间还给你。**
 
-[![版本](https://img.shields.io/badge/版本-v2.14.1-1f6feb)](https://github.com/skyjt/kmelearning-helper/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.15.0-1f6feb)](https://github.com/skyjt/kmelearning-helper/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Chrome MV3](https://img.shields.io/badge/Chrome-MV3-4285F4?logo=googlechrome&logoColor=white)](https://github.com/skyjt/kmelearning-helper/releases/latest)
 [![油猴脚本](https://img.shields.io/badge/Tampermonkey-支持-00485B?logo=tampermonkey&logoColor=white)](https://raw.githubusercontent.com/skyjt/kmelearning-helper/main/userscript/kme-learning-helper.user.js)
@@ -90,9 +90,9 @@ ZIP 不能直接加载，必须先解压。更新时下载新包解压替换原�
 1. 登录 `pc.kmelearning.com`，回到首页，助手会自动展开并列出待学项目。
 2. 列表没有及时更新时，点「待学项目」右侧的 **刷新**。
 3. 点击准备学习的项目，在提示中点 **确认开始**。
-4. 保持学习页可见。助手会按「播完 → 校验学习时长 → 测验或跳过 → 下一门」的顺序往下学。
+4. 保持学习页打开。开始播放后可以切换标签页。助手会在小节完成后切到下一节，并重新检查播放器可用倍速。
 
-切换标签页时，部分课程会暂停视频。开启自动学习和自动播放后，标签标题会在暂停时显示“视频已暂停”，切回学习页即可从原进度续播。
+「后台播放」默认开启，仅在自动学习和自动播放同时开启时生效。它会阻止 KME 主播放器因标签页隐藏而触发的自动暂停。浏览器限制自动播放、冻结标签页或设备休眠都可能中断播放。看到“视频已暂停”时，切回学习页即可尝试续播。
 
 也可以直接进入某个课程目录页，再点 **开始自动学习**，使用目录学习方式。
 
@@ -133,8 +133,9 @@ ZIP 不能直接加载，必须先解压。更新时下载新包解压替换原�
 | 设置 | 作用 |
 | --- | --- |
 | **自动播放** | 进入课程后自动开始播放视频 |
+| **后台播放** | 默认开启，切换标签页时继续播放并自动切节。关闭后恢复播放器原有的后台行为 |
 | **未完成自动补学** | 视频播完后先等待并刷新学习记录；确认时长不足时才按 1x 补学 |
-| **总时长达标再返回** | 返回列表前检查学习总时长是否达到课程要求 |
+| **总时长达标再返回** | 根据已知时长要求检查学习总时长。新版项目课程全勾后，返回项目目录核实完成状态 |
 | **AI 自动答题** | 遇到测验时调用已配置模型；开启后自动关闭「跳过做题页」 |
 | **全自动答题并提交** | 自动关闭须知、分析、填写、确认提交，并在通过后继续学习 |
 | **思考强度** | 跟随模型，或通过 `reasoning_effort` 选择不思考、低、中、高 |
@@ -194,10 +195,11 @@ ZIP 不能直接加载，必须先解压。更新时下载新包解压替换原�
 
 ## 最近更新
 
-最近一次更新（**v2.14.1**）修复了后台视频暂停后反复重试的问题。助手会提示暂停，切回学习页后自动续播。
+最近一次更新（**v2.15.0**）支持后台播放和自动切节。新版项目课程的小节全勾后，助手会核对项目目录的完成状态。
 
 | 版本 | 主要变化 |
 | --- | --- |
+| **v2.15.0** | 后台继续播放，按节检测 2x，自动切节并核对项目进度 |
 | **v2.14.1** | 视频在后台暂停时显示提示，切回学习页后从原进度续播 |
 | **v2.14.0** | 按小节自动选择平台开放的 2x，显示实际速率并按小节观看要求核对时长 |
 | **v2.13.3** | 修复新版进度卡导致的提前切换、小节数偏多和结束后误点时长栏 |
@@ -238,6 +240,13 @@ v2.10.0 起，首页以「选择待学项目」作为开始入口。直接点项
 <summary><b>学了一会儿停住了？</b></summary>
 
 平台页面结构更新可能导致识别失效。先刷新页面重试；仍有问题再更新扩展代码。
+
+</details>
+
+<details>
+<summary><b>所有小节都已打勾，为什么项目进度还没满？</b></summary>
+
+小节勾选和项目完成数可能不同步。助手会返回项目目录，最多等待约 15 秒。若项目仍未确认，助手会停止并提示核对记录。请检查未完成课程的学习记录，必要时联系平台管理员核对具体小节，避免重复播放最后一节。
 
 </details>
 
@@ -299,7 +308,7 @@ npm run icons               # 重新生成图标
 ```bash
 mkdir -p dist
 COPYFILE_DISABLE=1 zip -X -r dist/kme-learning-helper-chrome.zip \
-  manifest.json content.js styles.css icons
+  manifest.json content.js player-bridge.js styles.css icons INSTALL.md README.md LICENSE
 cp userscript/kme-learning-helper.user.js dist/kme-learning-helper.user.js
 ```
 
@@ -309,11 +318,12 @@ cp userscript/kme-learning-helper.user.js dist/kme-learning-helper.user.js
 | --- | --- |
 | `manifest.json` | Chrome MV3 扩展配置（版本号以此为准） |
 | `content.js` | 注入到学习页面的核心逻辑（含翻转设置面） |
+| `player-bridge.js` | 仅处理 KME 当前课程视频的后台自动暂停 |
 | `styles.css` | 浮窗、翻转设置面和控件样式 |
 | `icons/` | 扩展图标 |
 | `userscript/kme-learning-helper.user.js` | 可直接安装的油猴单文件（自动生成） |
 | `tests/extension-smoke.mjs` | 同时覆盖 Chrome 版和油猴版的 Playwright 烟雾测试 |
-| `tools/build-userscript.mjs` | 从共享核心、样式和图标生成油猴单文件 |
+| `tools/build-userscript.mjs` | 从共享核心、播放器脚本、样式和图标生成油猴单文件 |
 | `tools/generate-icons.mjs` | 图标生成脚本 |
 
 ---

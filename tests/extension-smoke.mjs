@@ -24,6 +24,7 @@ async function injectHelper(page) {
     });
     return;
   }
+  await page.addScriptTag({ path: path.join(sourceExtensionPath, "player-bridge.js") });
   await page.addStyleTag({ path: path.join(sourceExtensionPath, "styles.css") });
   await page.addScriptTag({ path: path.join(sourceExtensionPath, "content.js") });
 }
@@ -923,10 +924,71 @@ try {
   assert.equal(stoppedStatus, "已停止");
   await progressPage.close();
 
-  // A visible page may lose keyboard focus. KME pauses only after the tab is hidden.
-  const backgroundPage = await context.newPage();
-  await backgroundPage.goto("https://pc.kmelearning.com/jsncxyslhs/home/training/study/mock");
-  await backgroundPage.evaluate(() => {
+  // KME can remove the progress card once every video has a check mark, while
+  // the project catalog still reports only two of its three courses complete.
+  const checkedCourse = await context.newPage();
+  await checkedCourse.goto("https://pc.kmelearning.com/jsncxyslhs/home/training/study/mock");
+  await checkedCourse.evaluate(currentTarget => {
+    const titles = ["基础知识", "操作示例", "进阶技巧"];
+    const prefs = currentTarget === "userscript" ? window.__mockUserscriptStorage : window.__mockChromeStorage;
+    prefs.running = true;
+    prefs.runtime = {
+      catalogUrl: location.href, currentCourseTitle: titles[2], catalogTotal: 3, catalogCompleted: 2
+    };
+    const lessons = Array.from({ length: 10 }, (_, i) => `教学小节${i + 1}`);
+    const check = '<span data-icon="check">✓</span>';
+    const app = document.querySelector("#app");
+    app.innerHTML = `
+      <button id="back">返回</button>
+      <section class="course-wrap"><h1>${titles[2]}</h1><span>1 学时</span>
+        <div class="wmy-video"><div class="prism-player"><video></video></div></div>
+        <aside class="course-main-sidebar"><div class="scrollBody__Jdo84">
+          ${lessons.map((title, i) => `<div class="cursor-pointer items-center ${i === 9 ? "bg6__fWmBI" : ""}">
+            <span title="${title}">${title}</span> ${i === 9 ? "00:00:37" : "00:05:00"}${check}</div>`).join("")}
+        </div></aside>
+      </section>`;
+    const video = app.querySelector("video");
+    Object.defineProperties(video, {
+      duration: { value: 37 }, currentTime: { value: 0, writable: true },
+      paused: { value: true }, ended: { value: false }, readyState: { value: 4 }
+    });
+    video.play = async () => window.__mockLog.push("replay");
+    app.querySelector("aside").onclick = () => window.__mockLog.push("lesson");
+    app.querySelector("#back").onclick = () => {
+      window.__mockLog.push("back");
+      app.innerHTML = '<h1>示例培训</h1><p>「1个活动未完成」2/3</p>' +
+        titles.map((title, i) => `<div class="panelContent__VcTCG" data-index="${i}">
+          <span>${title} 课程</span>${i < 2 ? check : ""}</div>`).join("");
+      app.querySelectorAll(".panelContent__VcTCG").forEach(row => {
+        row.onclick = () => window.__mockLog.push("course:" + titles[row.dataset.index]);
+      });
+    };
+    new MutationObserver(() => {
+      if (document.title.includes("3/3")) window.__mockLog.push("premature-completion");
+    }).observe(document.querySelector("title"), { childList: true, subtree: true });
+  }, target);
+  await injectHelper(checkedCourse);
+  await checkedCourse.waitForSelector(".panelContent__VcTCG", { timeout: 8000 });
+  // Outlast the click lock and trigger a fresh catalog scan before asserting.
+  await checkedCourse.waitForTimeout(5100);
+  await checkedCourse.evaluate(() => window.__kmeLearningNavigator.tick("catalog-still-pending"));
+  await checkedCourse.waitForTimeout(250);
+  const checkedState = await checkedCourse.evaluate(() => window.__kmeLearningNavigator.inspect());
+  assert.deepEqual(await checkedCourse.evaluate(() => window.__mockLog), ["back"],
+    "return once without replaying the final video, reopening the course or claiming 3/3");
+  assert.deepEqual(checkedState.catalog.map(row => row.complete), [true, true, false]);
+  assert.deepEqual(checkedState.progress, { total: 3, completed: 2, percent: 67 });
+  await checkedCourse.evaluate(async () => {
+    document.querySelector('[data-index="2"]').insertAdjacentHTML("beforeend", '<span data-icon="check">✓</span>');
+    await window.__kmeLearningNavigator.tick("catalog-confirmed");
+  });
+  assert.deepEqual(await checkedCourse.evaluate(() => window.__kmeLearningNavigator.inspect().progress),
+    { total: 3, completed: 3, percent: 100 }, "wait for the real catalog check before counting completion");
+  await checkedCourse.close();
+
+  function setupBackgroundPlayer({ target, backgroundPlayback, failure }) {
+    const prefs = target === "userscript" ? window.__mockUserscriptStorage : window.__mockChromeStorage;
+    if (backgroundPlayback !== undefined) prefs.backgroundPlayback = backgroundPlayback;
     document.body.innerHTML = `
       <div class="wmy-video"><div class="prism-player">
         <video></video><div class="prism-setting-speed">倍速</div>
@@ -936,25 +998,40 @@ try {
         <div class="lesson-item active">当前视频 00:05:00</div>
         <div class="lesson-item">下一节 00:03:00</div>
       </aside>`;
-    const video = document.querySelector("video");
-    Object.defineProperties(video, {
-      duration: { value: 300 }, currentTime: { value: 120, writable: true },
-      paused: { value: false, writable: true }, readyState: { value: 4 }
-    });
-    document.querySelector("li").onclick = () => { video.playbackRate = 2; };
     window.__mediaActions = [];
-    video.pause = () => {
-      window.__mediaActions.push("pause");
-      video.paused = true;
-      video.dispatchEvent(new Event("pause"));
+    const prepareVideo = (video, next) => {
+      Object.defineProperties(video, {
+        duration: { value: next ? 180 : 300 }, currentTime: { value: next ? 0 : 120, writable: true },
+        paused: { value: next, writable: true }, readyState: { value: 4 }, ended: { value: false }
+      });
+      video.pause = () => {
+        window.__mediaActions.push("pause");
+        video.paused = true;
+        video.dispatchEvent(new Event("pause"));
+      };
+      video.play = async () => {
+        window.__mediaActions.push("play");
+        if (failure === "reject") throw new DOMException("Playback interrupted", "AbortError");
+        video.paused = false;
+        video.dispatchEvent(new Event("play"));
+        video.dispatchEvent(new Event("playing"));
+        if (failure === "repause") video.pause();
+      };
     };
-    video.play = async () => {
-      window.__mediaActions.push("play");
-      video.paused = false;
-      video.dispatchEvent(new Event("play"));
-      video.dispatchEvent(new Event("playing"));
+    prepareVideo(document.querySelector("video"), false);
+    document.querySelector("li").onclick = () => {
+      const video = document.querySelector("video");
+      video.dataset.selectedSpeed = "2x";
+      video.playbackRate = 2;
     };
-    document.querySelector("aside").onclick = () => window.__mediaActions.push("advance");
+    document.querySelector(".lesson-item:last-child").onclick = event => {
+      window.__mediaActions.push("advance");
+      document.querySelector(".lesson-item.active").classList.remove("active");
+      event.currentTarget.classList.add("active");
+      const next = document.createElement("video");
+      prepareVideo(next, true);
+      document.querySelector("video").replaceWith(next);
+    };
     window.__setHidden = hidden => {
       Object.defineProperties(document, {
         hidden: { configurable: true, value: hidden },
@@ -962,11 +1039,21 @@ try {
       });
       document.dispatchEvent(new Event("visibilitychange"));
     };
-  });
-  await injectHelper(backgroundPage);
-  await backgroundPage.waitForSelector("#kme-learning-navigator");
-  await backgroundPage.evaluate(() => window.__kmeLearningNavigator.start());
-  await backgroundPage.waitForFunction(() => document.querySelector("video").playbackRate === 2);
+  }
+
+  async function openBackgroundPage(options = {}) {
+    const page = await context.newPage();
+    await page.goto("https://pc.kmelearning.com/jsncxyslhs/home/training/study/mock");
+    await page.evaluate(setupBackgroundPlayer, { target, ...options });
+    await injectHelper(page);
+    await page.waitForSelector("#kme-learning-navigator");
+    await page.evaluate(() => window.__kmeLearningNavigator.start());
+    await page.waitForFunction(() => document.querySelector("video").playbackRate === 2);
+    return page;
+  }
+
+  // With background playback off, wait for visibility, not keyboard focus.
+  const backgroundPage = await openBackgroundPage({ backgroundPlayback: false });
   await backgroundPage.evaluate(async () => {
     window.dispatchEvent(new Event("blur"));
     await window.__kmeLearningNavigator.tick("blur-only");
@@ -1005,6 +1092,50 @@ try {
   assert.deepEqual(await backgroundPage.evaluate(() => window.__mediaActions), ["pause", "play", "pause"],
     "resume exactly once on return and never after an explicit stop");
   await backgroundPage.close();
+
+  // By default the completion mark advances the lesson even when KME has
+  // reset the player to zero and cleared its ended flag.
+  const hiddenCourse = await openBackgroundPage();
+  await hiddenCourse.evaluate(async () => {
+    window.__setHidden(true);
+    const video = document.querySelector("video");
+    video.currentTime = 0;
+    video.paused = true;
+    video.dispatchEvent(new Event("ended"));
+    document.querySelector(".lesson-item.active").insertAdjacentHTML("beforeend", '<span data-icon="check">✓</span>');
+    await window.__kmeLearningNavigator.tick("hidden-completed");
+  });
+  await hiddenCourse.waitForFunction(() => {
+    const video = document.querySelector("video");
+    return document.hidden && video.duration === 180 && !video.paused &&
+      video.dataset.selectedSpeed === "2x" && video.playbackRate === 2;
+  }, undefined, { timeout: 9000 });
+  await hiddenCourse.evaluate(() => window.__kmeLearningNavigator.tick("hidden-next"));
+  assert.deepEqual(await hiddenCourse.evaluate(() => window.__mediaActions), ["advance", "play"],
+    "the completed lesson must not replay, and its replacement must start exactly once");
+  await hiddenCourse.close();
+
+  // A player may reject play() or immediately pause after resolving it.
+  await Promise.all(["reject", "repause"].map(async failure => {
+    const page = await openBackgroundPage({ backgroundPlayback: true, failure });
+    await page.evaluate(async () => {
+      window.__setHidden(true);
+      document.querySelector("video").pause();
+      await window.__kmeLearningNavigator.tick("background-blocked");
+    });
+    const playCount = () => page.evaluate(() => window.__mediaActions.filter(action => action === "play").length);
+    await page.waitForTimeout(5100);
+    const attempts = await playCount();
+    assert.ok(attempts >= 1 && attempts <= 2, `${failure}: unexpected background play attempts: ${attempts}`);
+    await page.evaluate(async () => {
+      await window.__kmeLearningNavigator.stop();
+      document.querySelector("video").dispatchEvent(new Event("pause"));
+      await window.__kmeLearningNavigator.tick("background-stopped");
+    });
+    await page.waitForTimeout(2100);
+    assert.equal(await playCount(), attempts, `${failure}: stopping must cancel retries`);
+    await page.close();
+  }));
 
   // KME reuses the video node, but builds its speed choices only when settings opens.
   const speedPage = await context.newPage();
@@ -1075,6 +1206,8 @@ try {
   await injectHelper(speedPage);
   await speedPage.waitForSelector("#kme-learning-navigator");
   await speedPage.evaluate(() => window.__kmeLearningNavigator.start());
+  assert.equal(await speedPage.locator("video").evaluate(video => Object.hasOwn(video, "pause")), true,
+    "the primary video should have background playback enabled during automation");
   for (const mode of ["half", "limited", "disabled", "hidden", "lazy", "full", "no-menu", "legacy"]) {
     if (mode !== "half") await speedPage.evaluate(async mode => {
       window.__changeSpeedLesson(mode);
@@ -1116,6 +1249,8 @@ try {
     document.querySelector("video").playbackRate = 1.5;
   });
   await speedPage.waitForTimeout(1100);
+  assert.equal(await speedPage.locator("video").evaluate(video => Object.hasOwn(video, "pause")), false,
+    "stopping automation should restore the original pause method");
   assert.equal(await speedPage.locator("video").evaluate(video => video.playbackRate), 1.5,
     "stopped automation must leave manual playback speed alone");
   await speedPage.close();
