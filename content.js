@@ -16,6 +16,7 @@
     lastCourseRequiredSeconds: 0,
     lastCourseLearnedSeconds: 0,
     lastCourseTimeCheckedAt: 0,
+    watchTargets: null,
     docScrollDirection: 1,
     docScrollAt: 0
   };
@@ -1280,27 +1281,6 @@
     else setStatus("检测到做题页面，等待人工处理");
   }
 
-  function injectStyleFix() {
-    if (document.getElementById(`${EXT_ID}-style`)) return;
-    const style = document.createElement("style");
-    style.id = `${EXT_ID}-style`;
-    style.textContent = `
-      .wmy-video.wmy-video-speed-hidden .prism-setting-speed,
-      .${EXT_ID}-speed-visible .prism-setting-speed {
-        display: block !important;
-      }
-    `;
-    document.documentElement.appendChild(style);
-  }
-
-  function restoreSpeedMenu() {
-    injectStyleFix();
-    document.querySelectorAll(".wmy-video-speed-hidden").forEach((el) => {
-      el.classList.remove("wmy-video-speed-hidden");
-      el.classList.add(`${EXT_ID}-speed-visible`);
-    });
-  }
-
   const videos = memoScan(() => [...document.querySelectorAll("video")].filter(visible));
 
   const primaryVideo = memoScan(() => [...videos()].sort((a, b) => {
@@ -1309,22 +1289,105 @@
     return br.width * br.height - ar.width * ar.height;
   })[0] || null);
 
-  // Auto-learning always plays at 1x so the platform accrues real watch time; the speed menu
-  // restored by restoreSpeedMenu() stays available for manual viewing while auto-learning is off.
-  function applySpeed(video) {
-    if (!video || !state.settings.running) return;
-    try {
-      if (Math.abs(video.playbackRate - 1) > 0.01) video.playbackRate = 1;
-      if (Math.abs(video.defaultPlaybackRate - 1) > 0.01) video.defaultPlaybackRate = 1;
-    } catch {
-      // Some player wrappers briefly reject direct rate writes while initializing.
+  const videoSpeeds = new WeakMap();
+  const rateLabel = (video) => `${Number(video.playbackRate.toFixed(2))}x`;
+
+  // KME may reuse the same <video> for several lessons. The menu and the
+  // decision to replay at normal speed belong to this lesson only.
+  function speedSession(video) {
+    const item = activeContentItem();
+    const lesson = item ? lessonKey(item, contentItems().indexOf(item)) : progressLessonTitle();
+    const player = video.closest(".prism-player");
+    let session = videoSpeeds.get(video);
+    if (!session || session.player !== player || session.src !== video.currentSrc ||
+        (lesson && session.lesson !== lesson)) {
+      session = { player, lesson, src: video.currentSrc, probes: 0, attempts: 0, retryAt: 0, supplement: false, allowDouble: true };
+      videoSpeeds.set(video, session);
     }
+    return session;
+  }
+
+  function enabledSpeedControl(el) {
+    if (!el || el.closest("[disabled], [aria-disabled='true'], .disabled, [class*='-disabled'], [inert]")) return false;
+    const style = getComputedStyle(el);
+    return !el.hidden && el.getAttribute("aria-hidden") !== "true" && style.display !== "none" &&
+      style.visibility !== "hidden" && style.pointerEvents !== "none" && Number(style.opacity) !== 0;
+  }
+
+  function doubleSpeedOption(session) {
+    const { player } = session;
+    if (!player || player.closest(".wmy-video-speed-hidden, .kme-learning-navigator-speed-visible")) return null;
+    const entry = player.querySelector(".prism-setting-speed");
+    if (!enabledSpeedControl(entry)) return null;
+    const button = player.querySelector(".prism-setting-btn");
+    const menu = player.querySelector(".prism-setting-list");
+    if (button && !enabledSpeedControl(button)) return null;
+    const optionSelector = ".prism-speed-selector .selector-list li";
+
+    // Prism populates the list synchronously on opening Settings. Close only
+    // the menu we opened, and bound retries while a new player initializes.
+    if (!player.querySelector(optionSelector) && button && menu && getComputedStyle(menu).display === "none" &&
+        session.probes < 2 && now() >= session.retryAt) {
+      session.probes += 1;
+      session.retryAt = now() + 1500;
+      button.click();
+      if (menu.isConnected && getComputedStyle(menu).display !== "none") button.click();
+    }
+    return [...player.querySelectorAll(optionSelector)].find((option) =>
+      /^2(?:\.0+)?(?:x|×|倍速?)$/i.test(compact(option.textContent)) && enabledSpeedControl(option));
+  }
+
+  function useNormalSpeed(video, player) {
+    if (video.playbackRate !== 1 && player && !player.closest(".wmy-video-speed-hidden")) {
+      const normal = [...player.querySelectorAll(".prism-speed-selector li")]
+        .find((option) => /^1(?:\.0+)?(?:x|×|倍速?)$/i.test(compact(option.textContent)));
+      if (enabledSpeedControl(normal)) normal.click();
+    }
+    if (video.playbackRate !== 1) video.playbackRate = 1;
+    if (video.defaultPlaybackRate !== 1) video.defaultPlaybackRate = 1;
+  }
+
+  function applySpeed(video) {
+    if (!state.settings.running || !video?.isConnected || video !== primaryVideo()) return;
+    const session = speedSession(video);
+    try {
+      const progress = lessonProgress();
+      const item = activeContentItem();
+      // Keep the last known restriction when switching to the records tab.
+      // During a lesson transition the previous card can briefly remain in view.
+      if (progress.title) {
+        const title = item?.querySelector("span[title]")?.title;
+        const matchesVideo = (!title || normalize(title) === progress.title) &&
+          progress.length > 0 && Math.abs(progress.length - Math.floor(video.duration)) <= 1;
+        session.allowDouble = matchesVideo && progress.required > 0 && progress.required <= Math.ceil(progress.length / 2);
+        if (matchesVideo && item && progress.required && progress.required <= progress.length) {
+          rememberWatchTime(session.lesson, progress.required);
+        }
+      }
+      const option = !session.supplement && !video.ended && !itemComplete(item) && session.allowDouble &&
+        doubleSpeedOption(session);
+      if (option && video.playbackRate !== 2 && session.attempts < 2) {
+        session.attempts += 1;
+        option.click();
+      }
+      if (!option || video.playbackRate !== 2) useNormalSpeed(video, session.player);
+    } catch {
+      // The media or its controls may have been replaced during a source change.
+      if (video.isConnected && video.playbackRate !== 1) video.playbackRate = 1;
+    }
+  }
+
+  function useSupplementSpeed(video) {
+    const session = speedSession(video);
+    session.supplement = true;
+    useNormalSpeed(video, session.player);
   }
 
   function bindVideo(video) {
     if (!video || state.videos.has(video)) return;
     state.videos.add(video);
     applySpeed(video);
+    video.addEventListener("loadstart", () => videoSpeeds.delete(video));
 
     video.addEventListener("ratechange", () => {
       if (!state.settings.running) return;
@@ -1335,7 +1398,7 @@
       if (!state.settings.running || !video.isConnected) return;
       applySpeed(video);
       const duration = Number.isFinite(video.duration) ? Math.round(video.duration) : 0;
-      state.lastVideoState = duration ? `视频播放中，1x，约 ${duration} 秒` : "视频播放中，1x";
+      state.lastVideoState = `视频播放中，${rateLabel(video)}` + (duration ? `，约 ${duration} 秒` : "");
       setStatus(state.lastVideoState);
     });
 
@@ -1355,7 +1418,7 @@
 
     try {
       await playVideoWithGuard(video);
-      setStatus("已自动播放，保持 1x 等平台心跳确认");
+      setStatus(`已自动播放，当前 ${rateLabel(video)}`);
       return true;
     } catch (error) {
       if (error?.name === "KmeMediaStaleError") {
@@ -1367,7 +1430,7 @@
         try {
           video.muted = true;
           await playVideoWithGuard(video);
-          setStatus("已静音自动播放，保持 1x 等平台心跳确认");
+          setStatus(`已静音自动播放，当前 ${rateLabel(video)}`);
           return true;
         } catch (mutedError) {
           if (mutedError?.name === "KmeMediaStaleError") {
@@ -1516,12 +1579,42 @@
     return false;
   }
 
-  // The new progress card shows a lesson name even while the directory is repainting.
-  const progressLessonTitle = memoScan(() => {
+  // The watch target can be shorter than the playback target. KME removes
+  // the first row as soon as it marks a lesson complete.
+  const lessonProgress = memoScan(() => {
     const heading = [...document.querySelectorAll(".course-main-sidebar p[title], .scrollBody__Jdo84 p[title]")]
       .find((el) => visible(el) && /^当前\s*[:：]/.test(textOf(el)));
-    return normalize(heading?.title);
+    const card = textOf(heading?.parentElement?.parentElement);
+    const watch = card.match(/已观看时长\s*([\d:：]+)\s*\/\s*([\d:：]+)/);
+    const played = card.match(/已播放进度\s*([\d:：]+)\s*\/\s*([\d:：]+)/);
+    return {
+      title: normalize(heading?.title),
+      watched: parseClockToSeconds(watch?.[1]),
+      required: parseClockToSeconds(watch?.[2]),
+      played: parseClockToSeconds(played?.[1]),
+      length: parseClockToSeconds(played?.[2])
+    };
   });
+
+  const progressLessonTitle = () => lessonProgress().title;
+
+  function lessonKey(item, index) {
+    const name = item.querySelector("span[title]")?.title || titleFromText(textOf(item));
+    return `${index}:${compact(name)}:${parseClockToSeconds(textOf(item))}`;
+  }
+
+  function watchCourseKey() {
+    return `${location.pathname}::${textOf(courseRoot()?.querySelector("h1")) || state.runtime.currentCourseTitle}`;
+  }
+
+  function rememberWatchTime(key, seconds) {
+    const course = watchCourseKey();
+    const prior = state.runtime.watchTargets;
+    const targets = prior?.course === course ? prior.targets : {};
+    if (targets[key] !== seconds) {
+      runtimePatch({ watchTargets: { course, targets: { ...targets, [key]: seconds } } });
+    }
+  }
 
   const activeContentItem = memoScan(() => {
     const items = contentItems();
@@ -1611,10 +1704,13 @@
   }
 
   function courseRequiredSeconds({ preferDirectoryDuration = false } = {}) {
+    const saved = state.runtime.watchTargets;
+    const targets = saved?.course === watchCourseKey() ? saved.targets : null;
     const itemSeconds = contentItems()
-      .map((item) => parseClockToSeconds(textOf(item)))
+      .map((item, index) => targets?.[lessonKey(item, index)] || parseClockToSeconds(textOf(item)))
       .filter((seconds) => seconds > 0);
     const summed = itemSeconds.reduce((total, seconds) => total + seconds, 0);
+    if (targets && summed) return { seconds: summed, source: "小节观看时长" };
     if (preferDirectoryDuration && summed) return { seconds: summed, source: "目录视频时长" };
 
     const root = courseRoot();
@@ -1854,6 +1950,7 @@
       completedCourseTitles: uniqueStrings([...completedTitles, title]),
       catalogCompleted: isNewComplete && total ? Math.min(total, completed + 1) : completed,
       catalogProgressAt: isNewComplete && total ? now() : Number(state.runtime.catalogProgressAt || 0),
+      watchTargets: null,
       currentCourseTitle: "",
       lastCourseRequiredSeconds: 0,
       lastCourseLearnedSeconds: 0,
@@ -1902,10 +1999,9 @@
 
     const liveVideos = videos();
     liveVideos.forEach(bindVideo);
-    liveVideos.forEach(applySpeed);
     const video = primaryVideo();
     if (video) {
-      applySpeed(video);
+      useSupplementSpeed(video);
       const duration = Number.isFinite(video.duration) ? Number(video.duration) : 0;
       if (!video.paused && !video.ended) {
         setStatus(`${message}，当前视频 ${Math.floor(video.currentTime)} / ${Math.floor(duration || 0)} 秒`);
@@ -1916,8 +2012,6 @@
         if (video.ended || (duration > 0 && video.currentTime >= duration - 1) || video.currentTime > 3) {
           video.currentTime = 0;
         }
-        video.playbackRate = 1;
-        video.defaultPlaybackRate = 1;
         await playVideoWithGuard(video);
         setStatus(`${message}，已重播当前视频`);
         return true;
@@ -1965,6 +2059,15 @@
     setStatus("视频已完整播放，等待平台确认完成状态");
     if (await waitForCurrentContentComplete()) return "marker";
     if (!state.settings.running || !video?.isConnected || pageLooksQuestion()) return "changed";
+    const progress = lessonProgress();
+    if (progress.required && progress.length) {
+      // A previous replay can inflate the course total but cannot make up for
+      // a shortfall explicitly reported for this lesson.
+      if (progress.watched < progress.required || progress.played < progress.length) return "unconfirmed";
+      state.recoveryExhaustedKey = videoKey;
+      setStatus("本节观看时长和播放进度均已达标，等待平台完成标记");
+      return "recorded";
+    }
 
     // KME can persist every watch-time heartbeat before the directory checkmark is
     // repainted. Refresh the server-backed record before deciding that a full replay is
@@ -2031,8 +2134,7 @@
     try {
       video.pause();
       video.currentTime = 0;
-      video.playbackRate = 1;
-      video.defaultPlaybackRate = 1;
+      useSupplementSpeed(video);
       await playVideoWithGuard(video);
       setStatus("视频结束但未完成，已按 1x 重播补足平台学习时长");
       return true;
@@ -2097,7 +2199,6 @@
   }
 
   async function handleContent() {
-    restoreSpeedMenu();
     const liveVideos = videos();
     liveVideos.forEach(bindVideo);
     liveVideos.forEach(applySpeed);
@@ -2164,7 +2265,7 @@
       const progress = Number.isFinite(video.duration) && video.duration > 0
         ? `${Math.floor(video.currentTime)} / ${Math.floor(video.duration)} 秒`
         : "等待播放器时长";
-      setStatus(`正在学习视频：${progress}`);
+      setStatus(`正在学习视频：${progress} · ${rateLabel(video)}`);
       return;
     }
 
@@ -2240,6 +2341,7 @@
 
   async function beginLearningSession({ catalogUrl, progress, status }) {
     state.recoveryExhaustedKey = "";
+    videos().forEach((video) => videoSpeeds.delete(video));
     await runtimePatch({
       catalogUrl,
       currentCourseTitle: "",
@@ -2451,7 +2553,7 @@
     if (catalogCount) parts.push(`课程 ${catalogCount}`);
     if (contentCount) parts.push(`小节 ${contentCount}`);
     if (video && Number.isFinite(video.duration)) {
-      parts.push(`视频 ${Math.floor(video.currentTime)}/${Math.floor(video.duration)} 秒`);
+      parts.push(`视频 ${Math.floor(video.currentTime)}/${Math.floor(video.duration)} 秒 · ${rateLabel(video)}`);
     }
     const requiredSeconds = Number(state.runtime.lastCourseRequiredSeconds || 0);
     const learnedSeconds = Number(state.runtime.lastCourseLearnedSeconds || 0);
@@ -3324,7 +3426,6 @@
       }
     });
     window.addEventListener("resize", resizeSettingsFace);
-    restoreSpeedMenu();
     videos().forEach(bindVideo);
 
     const observer = new MutationObserver(scheduleTick);
@@ -3338,7 +3439,6 @@
     state.scanTimer = window.setInterval(() => tick("timer"), 2000);
     state.speedTimer = window.setInterval(() => {
       syncPanelForUrl();
-      restoreSpeedMenu();
       const liveVideos = videos();
       liveVideos.forEach(bindVideo);
       liveVideos.forEach(applySpeed);

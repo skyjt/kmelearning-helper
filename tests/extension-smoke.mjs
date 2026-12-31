@@ -906,11 +906,11 @@ try {
     last.insertAdjacentHTML("beforeend", '<span data-icon="check">✓</span>');
     document.querySelector("#progress-card p").outerHTML = '<p title="视频案例">当前：视频案例</p>';
     document.querySelector("#progress-card").lastElementChild.previousElementSibling.textContent = "已播放进度 3:10 / 3:10";
-    document.querySelector("aside").insertAdjacentHTML("beforeend", '<div class="flex items-center">学习总时长 00:08:46</div>');
+    document.querySelector("aside").insertAdjacentHTML("beforeend", '<div class="flex items-center">学习总时长 00:06:10</div>');
   });
   await progressPage.waitForFunction(() => window.__progressClicks.length > 1, undefined, { timeout: 9000 });
   assert.deepEqual(await progressPage.evaluate(() => window.__progressClicks), ["视频案例 00:03:10", "返回"],
-    "the last lesson should return after 8:46 of actual lessons, without clicking progress metrics or replaying to reach 1h");
+    "the last lesson should return at 6:10 (25 + 155 + 190 seconds), without replaying to reach 1h");
   assert.equal(await progressPage.evaluate(() => window.__kmeLearningNavigator.inspect().content.length), 3,
     "layout rows outside the progress card must not count as lessons either");
   const stoppedStatus = await progressPage.evaluate(async () => {
@@ -922,6 +922,153 @@ try {
   });
   assert.equal(stoppedStatus, "已停止");
   await progressPage.close();
+
+  // KME reuses the video node, but builds its speed choices only when settings opens.
+  const speedPage = await context.newPage();
+  await speedPage.goto("https://pc.kmelearning.com/jsncxyslhs/home/training/study/mock");
+  await speedPage.evaluate(() => {
+    document.body.innerHTML = `
+      <section class="course-wrap">
+        <div class="wmy-video"><div class="prism-player">
+          <video></video>
+          <button class="prism-setting-btn">设置</button>
+          <div class="prism-setting-list" style="display:none">
+            <div class="prism-setting-item prism-setting-speed">倍速</div>
+          </div>
+          <div class="prism-speed-selector" style="display:none"><ul class="selector-list"></ul></div>
+        </div></div>
+        <aside class="course-main-sidebar"><div class="scrollBody__Jdo84"></div></aside>
+      </section>`;
+    const video = document.querySelector("video");
+    Object.defineProperties(video, {
+      duration: { value: 311 }, currentTime: { value: 90 }, paused: { value: false }
+    });
+    const settings = document.querySelector(".prism-setting-list");
+    const selector = document.querySelector(".prism-speed-selector");
+    let options = selector.querySelector("ul");
+    const button = document.querySelector(".prism-setting-btn");
+    const close = () => { settings.style.display = selector.style.display = "none"; };
+    settings.querySelector(".prism-setting-speed").onclick = () => {
+      settings.style.display = "none";
+      selector.style.display = "block";
+    };
+    selector.onclick = event => {
+      const option = event.target.closest("li");
+      window.__speedClicks.push(option.textContent);
+      if (option.getAttribute("aria-disabled") === "true") return;
+      video.playbackRate = parseFloat(option.textContent);
+      options.querySelector(".current").classList.remove("current");
+      option.classList.add("current");
+      close();
+    };
+    window.__changeSpeedLesson = mode => {
+      window.__speedClicks = [];
+      document.querySelector(".wmy-video").classList.toggle("wmy-video-speed-hidden", mode === "hidden");
+      const title = "小节 " + mode;
+      document.querySelector(".scrollBody__Jdo84").innerHTML = (mode === "legacy" ? "" : `
+        <div>
+          <div class="flex items-center"><p title="${title}">当前：<span>${title}</span></p><span>学习中</span></div>
+          <div class="flex items-center">已观看时长 0:45 / ${mode === "full" ? "5:11" : "2:35"}</div>
+          <div class="flex items-center">已播放进度 1:30 / 5:11</div>
+          <div>需满足以上条件，方可标记为已完成</div>
+        </div>`) + `<div class="cursor-pointer bg6__fWmBI"><span title="${title}">${title}</span> 00:05:11</div>`;
+      options.replaceChildren();
+      if (mode === "lazy") options.remove();
+      if (mode === "no-menu") [button, settings, selector].forEach(el => el.remove());
+      else if (!button.isConnected) video.after(button, settings, selector);
+      button.onclick = () => {
+        if (settings.style.display !== "none" || selector.style.display !== "none") return close();
+        settings.style.display = "block";
+        if (!options.isConnected) {
+          selector.innerHTML = '<ul class="selector-list"></ul>';
+          options = selector.querySelector("ul");
+        }
+        options.innerHTML = `<li class="current"><span>1x</span></li>
+          <li ${mode === "disabled" ? 'aria-disabled="true"' : ""}><span>${mode === "limited" ? "1.5x" : "2x"}</span></li>`;
+      };
+    };
+    window.__changeSpeedLesson("half");
+  });
+  await injectHelper(speedPage);
+  await speedPage.waitForSelector("#kme-learning-navigator");
+  await speedPage.evaluate(() => window.__kmeLearningNavigator.start());
+  for (const mode of ["half", "limited", "disabled", "hidden", "lazy", "full", "no-menu", "legacy"]) {
+    if (mode !== "half") await speedPage.evaluate(async mode => {
+      window.__changeSpeedLesson(mode);
+      await window.__kmeLearningNavigator.tick("speed-change");
+    }, mode);
+    const expected = ["half", "lazy", "legacy"].includes(mode) ? 2 : 1;
+    await speedPage.waitForFunction(rate => document.querySelector("video").playbackRate === rate,
+      expected, { timeout: 4000 });
+    const clicks = await speedPage.evaluate(() => window.__speedClicks);
+    assert.deepEqual(clicks.filter(label => label !== "1x"), expected === 2 ? ["2x"] : [], mode);
+    assert.equal(await speedPage.locator(".prism-setting-list:visible, .prism-speed-selector:visible").count(), 0, mode);
+    assert.equal(await speedPage.locator(".wmy-video-speed-hidden").count(), mode === "hidden" ? 1 : 0, mode);
+    if (mode === "half") {
+      for (const part of ["status-text", "summary"]) {
+        assert.match(await speedPage.locator("#kme-learning-navigator-" + part).textContent(), /2[x×]/i);
+      }
+    }
+    if (mode === "full") {
+      await speedPage.evaluate(async () => {
+        document.querySelector(".scrollBody__Jdo84").firstElementChild.remove();
+        await window.__kmeLearningNavigator.tick("missing-card");
+      });
+      assert.equal(await speedPage.locator("video").evaluate(video => video.playbackRate), 1,
+        "losing the card must not lift this lesson's full-time requirement");
+    }
+  }
+  await speedPage.evaluate(async () => {
+    document.querySelector(".bg6__fWmBI").insertAdjacentHTML("beforeend", '<span data-icon="check">✓</span>');
+    document.querySelector("aside").insertAdjacentHTML("beforeend", "<p>学习总时长 00:00:45</p>");
+    await window.__kmeLearningNavigator.tick("speed-supplement");
+  });
+  await speedPage.waitForFunction(() => document.querySelector("#kme-learning-navigator-status-text")
+    .textContent.includes("课程总时长不足"), undefined, { timeout: 4000 });
+  await speedPage.waitForTimeout(1100);
+  assert.equal(await speedPage.locator("video").evaluate(video => video.playbackRate), 1,
+    "the speed timer must keep catch-up playback at 1x even with an available 2x option");
+  await speedPage.evaluate(async () => {
+    await window.__kmeLearningNavigator.stop();
+    document.querySelector("video").playbackRate = 1.5;
+  });
+  await speedPage.waitForTimeout(1100);
+  assert.equal(await speedPage.locator("video").evaluate(video => video.playbackRate), 1.5,
+    "stopped automation must leave manual playback speed alone");
+  await speedPage.close();
+
+  // Course totals from other lessons must neither mask a shortfall nor force
+  // another replay when the two per-lesson requirements are already met.
+  for (const short of [true, false]) {
+    const ended = await context.newPage();
+    await ended.goto("https://pc.kmelearning.com/jsncxyslhs/home/training/study/mock");
+    await ended.evaluate(({ short, target }) => {
+      const prefs = target === "userscript" ? window.__mockUserscriptStorage : window.__mockChromeStorage;
+      prefs.completionConfirmWaitMs = 50;
+      document.body.innerHTML = `
+        <video></video><aside class="course-main-sidebar">
+          <div><div><p title="示例小节">当前：示例小节</p><span>学习中</span></div>
+            <div>已观看时长 ${short ? "2:29" : "2:35"} / 2:35</div><div>已播放进度 5:11 / 5:11</div></div>
+          <div class="lesson-item active">示例小节 00:05:11</div><div class="lesson-item">后续小节 00:03:00</div>
+          <p>学习总时长 ${short ? "00:24:00" : "00:02:35"}</p></aside>`;
+      const video = document.querySelector("video");
+      Object.defineProperties(video, {
+        duration: { value: 311 }, currentTime: { value: 311, writable: true },
+        ended: { get: () => video.currentTime === 311 }
+      });
+      window.__endActions = [];
+      video.play = async () => window.__endActions.push(video.playbackRate);
+      document.querySelector("aside").onclick = () => window.__endActions.push("advance");
+    }, { short, target });
+    await injectHelper(ended);
+    await ended.waitForSelector("#kme-learning-navigator");
+    await ended.evaluate(() => window.__kmeLearningNavigator.start());
+    await ended.waitForFunction(() => /已按 1x 重播|均已达标/.test(
+      document.querySelector("#kme-learning-navigator-status-text").textContent
+    ), undefined, { timeout: 3000 });
+    assert.deepEqual(await ended.evaluate(() => window.__endActions), short ? [1] : []);
+    await ended.close();
+  }
 
   // A loading page must not let the platform-control scanner click the helper itself.
   const loadingPage = await context.newPage();
