@@ -1332,7 +1332,7 @@
     });
 
     video.addEventListener("play", () => {
-      if (!video.isConnected) return;
+      if (!state.settings.running || !video.isConnected) return;
       applySpeed(video);
       const duration = Number.isFinite(video.duration) ? Math.round(video.duration) : 0;
       state.lastVideoState = duration ? `视频播放中，1x，约 ${duration} 秒` : "视频播放中，1x";
@@ -1340,6 +1340,7 @@
     });
 
     video.addEventListener("ended", () => {
+      if (!state.settings.running || !video.isConnected) return;
       setStatus("视频已播放到结尾，等待平台完成标记");
       window.setTimeout(() => tick("video-ended"), state.settings.nextDelayMs);
     });
@@ -1418,13 +1419,18 @@
   }
 
   const catalogRows = memoScan(() => {
+    // The training player can share the catalog URL and the "N个活动" heading.
+    // Its sidebar lessons are never top-level training activities.
+    const outsideLessonSidebar = (el) => !el.closest(".course-main-sidebar, .scrollBody__Jdo84");
     const panelRows = [...document.querySelectorAll("[class*='panelContent']")]
+      .filter(outsideLessonSidebar)
       .filter(visible)
       .filter((el) => meaningfulRowText(textOf(el)) && /课程|视频|培训|安全|邮件|软件|信息|口令/.test(textOf(el)));
 
     if (panelRows.length) return dedupeElements(panelRows);
 
     const candidates = [...document.querySelectorAll("button, a, [role='button'], [class*='cursor-pointer']")]
+      .filter(outsideLessonSidebar)
       .filter(visible)
       .filter((el) => {
         const text = textOf(el);
@@ -1510,7 +1516,15 @@
     return false;
   }
 
+  // The new progress card shows a lesson name even while the directory is repainting.
+  const progressLessonTitle = memoScan(() => {
+    const heading = [...document.querySelectorAll(".course-main-sidebar p[title], .scrollBody__Jdo84 p[title]")]
+      .find((el) => visible(el) && /^当前\s*[:：]/.test(textOf(el)));
+    return normalize(heading?.title);
+  });
+
   const activeContentItem = memoScan(() => {
+    const items = contentItems();
     const selectors = [
       ".scrollBody__Jdo84 [class*='active']",
       ".scrollBody__Jdo84 [class*='selected']",
@@ -1521,8 +1535,13 @@
       "[aria-current='page']"
     ];
     for (const selector of selectors) {
-      const el = contentItems().find((item) => item.matches(selector) || item.querySelector(selector));
+      const el = items.find((item) => item.matches(selector) || item.querySelector(selector));
       if (el) return el;
+    }
+    const title = progressLessonTitle();
+    if (title) {
+      const matches = items.filter((item) => normalize(item.querySelector("span[title]")?.title) === title);
+      if (matches.length === 1) return matches[0];
     }
     return null;
   });
@@ -1537,8 +1556,11 @@
   const contentItems = memoScan(() => {
     const roots = contentRoots();
     const items = [];
+    const rowSelector = "button, a, [role='button'], [class*='cursor-pointer'], [class*='chapter'], [class*='lesson']";
     for (const root of roots) {
-      const candidates = [...root.querySelectorAll("button, a, [role='button'], [class*='cursor-pointer'], [class*='item'], [class*='chapter'], [class*='lesson']")]
+      const candidates = [...root.querySelectorAll(`${rowSelector}, [class*='item']`)]
+        // Layout utilities like items-center also occur on progress and record rows.
+        .filter((el) => el.matches(rowSelector) || [...el.classList].some((name) => /item(?!s-)/.test(name)))
         .filter(visible)
         // Expanded chapter headers and their containers are not playable lesson rows.
         .filter((el) => !el.matches("[aria-expanded]") && !el.querySelector("[aria-expanded]"))
@@ -1571,13 +1593,16 @@
 
   function currentContentComplete() {
     const active = activeContentItem();
-    if (active && itemComplete(active)) return true;
+    if (active) return itemComplete(active);
+    // The progress card says "方可标记为已完成" while still learning. Neither
+    // that instruction nor a completed sibling is evidence about this lesson.
+    if (progressLessonTitle()) return false;
+    const items = contentItems();
+    if (!items.length) return textLooksComplete(bodyText().replace(/方可标记为已完成/g, ""));
     const title = compact(currentTitle());
-    if (title) {
-      const matchingItem = contentItems().find((item) => compact(textOf(item)).includes(title));
-      if (matchingItem && itemComplete(matchingItem)) return true;
-    }
-    return textLooksComplete(bodyText());
+    if (!title) return false;
+    const matches = items.filter((item) => compact(titleFromText(textOf(item))) === title);
+    return matches.length === 1 && itemComplete(matches[0]);
   }
 
   function courseRoot() {
@@ -1726,9 +1751,7 @@
     const items = contentItems();
     if (!items.length) return null;
     const active = activeContentItem();
-    const activeIndex = active
-      ? items.findIndex((item) => item === active || item.contains(active) || active.contains(item) || compact(textOf(item)).includes(compact(textOf(active))))
-      : -1;
+    const activeIndex = items.indexOf(active);
     const ordered = activeIndex >= 0
       ? (wrap ? [...items.slice(activeIndex + 1), ...items.slice(0, activeIndex)] : items.slice(activeIndex + 1))
       : items;
@@ -1962,7 +1985,9 @@
       requirement.learnedSeconds > 0 && requirement.satisfied;
     if (!recordConfirmsCompletion) return "unconfirmed";
 
-    const next = nextContentItem({ wrap: false, includeSkippedQuestions: true });
+    // A cumulative record can include replays of other lessons. On the new
+    // player wait for the current row's checkmark even if the total is high.
+    const next = !progressLessonTitle() && nextContentItem({ wrap: false, includeSkippedQuestions: true });
     if (next) {
       state.recoveryExhaustedKey = "";
       await runtimePatch({ recoveryKey: "", recoveryCount: 0 });
@@ -2102,7 +2127,9 @@
         return;
       }
 
-      const requirement = await courseTimeRequirement();
+      // On the progress-card player the credit label (e.g. 1 学时) need not
+      // equal the combined duration of the actual lessons.
+      const requirement = await courseTimeRequirement({ preferDirectoryDuration: Boolean(progressLessonTitle()) });
       if (!requirement.satisfied) {
         await supplementCourseTime(requirement);
         return;

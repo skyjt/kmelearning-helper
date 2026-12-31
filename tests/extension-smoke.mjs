@@ -835,6 +835,94 @@ try {
   assert.deepEqual(await chapterPage.evaluate(() => window.__chapterClicks), ["概述", "产品发展"]);
   await chapterPage.close();
 
+  // The training player now shares its URL with the catalog and shows two progress metrics.
+  const progressPage = await context.newPage();
+  await progressPage.goto("https://pc.kmelearning.com/jsncxyslhs/home/training/study/mock");
+  await progressPage.evaluate(() => {
+    document.body.innerHTML = `
+      <div>3个活动</div>
+      <section class="course-wrap">
+        <h1>视频导览</h1><span>1学时</span><button id="back">返回</button>
+        <video></video>
+        <aside class="course-main-sidebar"><div class="scrollBody__Jdo84">
+          <div id="progress-card">
+            <div class="flex items-center"><p title="示例小节">当前：<span>示例小节</span></p><span>学习中</span></div>
+            <div class="flex items-center"><span aria-label="check-circle">✓</span>已观看时长 2:45 / 2:35</div>
+            <div class="flex items-center">已播放进度 2:45 / 5:11</div>
+            <div>需满足以上条件，方可标记为已完成</div>
+          </div>
+          <div class="ant5-collapse-content-box">
+            <div class="group cursor-pointer items-center"><span title="视频导览">视频导览</span>
+              <span>00:00:25</span><span data-icon="check">✓</span></div>
+            <div class="group cursor-pointer items-center bg6__fWmBI text-primary" id="playing">
+              <span title="示例小节">示例小节</span> <span>00:05:11</span><svg aria-label="53%" width="14" height="14"></svg></div>
+            <div class="group cursor-pointer items-center"><span title="视频案例">视频案例</span> <span>00:03:10</span></div>
+          </div>
+        </div></aside>
+      </section>`;
+    Object.defineProperties(document.querySelector("video"), {
+      duration: { value: 311 }, currentTime: { value: 165, writable: true }, paused: { value: false, writable: true }
+    });
+    window.__progressClicks = [];
+    document.querySelector("#back").onclick = () => window.__progressClicks.push("返回");
+    document.querySelector("aside").onclick = event => window.__progressClicks.push(event.target.innerText.trim());
+  });
+  await injectHelper(progressPage);
+  await progressPage.waitForSelector("#kme-learning-navigator");
+  const progressScan = await progressPage.evaluate(() => window.__kmeLearningNavigator.inspect());
+  assert.deepEqual(progressScan.catalog, [], "two video lesson titles must not form a training catalog");
+  assert.deepEqual(progressScan.content.map(item => item.complete), [true, false, false]);
+  assert.equal(progressScan.nextContent, "视频案例 00:03:10");
+  await progressPage.evaluate(() => window.__kmeLearningNavigator.start());
+  await progressPage.waitForTimeout(250);
+  assert.deepEqual(await progressPage.evaluate(() => window.__progressClicks), [],
+    "meeting one metric and displaying the completion instructions must not advance the video");
+  await progressPage.evaluate(async () => {
+    document.querySelector("#playing").classList.remove("bg6__fWmBI", "text-primary");
+    await window.__kmeLearningNavigator.tick("progress-transition");
+  });
+  await progressPage.waitForTimeout(250);
+  assert.deepEqual(await progressPage.evaluate(() => window.__progressClicks), [],
+    "losing the highlight during a rerender must not turn instructions into a completion");
+  await progressPage.evaluate(async () => {
+    const video = document.querySelector("video");
+    video.currentTime = 0;
+    video.paused = true;
+    document.querySelector("#progress-card").innerHTML = `
+      <div class="flex items-center"><p title="示例小节">当前：示例小节</p><span>已完成</span></div>
+      <div class="flex items-center">已播放进度 5:11 / 5:11</div><div>该章节已完成学习</div>`;
+    const playing = document.querySelector("#playing");
+    playing.classList.add("bg6__fWmBI", "text-primary");
+    playing.querySelector("svg").outerHTML = '<span data-icon="check">✓</span>';
+    await window.__kmeLearningNavigator.tick("lesson-confirmed");
+  });
+  await progressPage.waitForFunction(() => window.__progressClicks.length > 0);
+  assert.deepEqual(await progressPage.evaluate(() => window.__progressClicks), ["视频案例 00:03:10"]);
+  await progressPage.evaluate(() => {
+    const playing = document.querySelector("#playing");
+    playing.classList.remove("bg6__fWmBI", "text-primary");
+    const last = playing.nextElementSibling;
+    last.classList.add("bg6__fWmBI", "text-primary");
+    last.insertAdjacentHTML("beforeend", '<span data-icon="check">✓</span>');
+    document.querySelector("#progress-card p").outerHTML = '<p title="视频案例">当前：视频案例</p>';
+    document.querySelector("#progress-card").lastElementChild.previousElementSibling.textContent = "已播放进度 3:10 / 3:10";
+    document.querySelector("aside").insertAdjacentHTML("beforeend", '<div class="flex items-center">学习总时长 00:08:46</div>');
+  });
+  await progressPage.waitForFunction(() => window.__progressClicks.length > 1, undefined, { timeout: 9000 });
+  assert.deepEqual(await progressPage.evaluate(() => window.__progressClicks), ["视频案例 00:03:10", "返回"],
+    "the last lesson should return after 8:46 of actual lessons, without clicking progress metrics or replaying to reach 1h");
+  assert.equal(await progressPage.evaluate(() => window.__kmeLearningNavigator.inspect().content.length), 3,
+    "layout rows outside the progress card must not count as lessons either");
+  const stoppedStatus = await progressPage.evaluate(async () => {
+    await window.__kmeLearningNavigator.stop();
+    const video = document.querySelector("video");
+    video.dispatchEvent(new Event("play"));
+    video.dispatchEvent(new Event("ended"));
+    return document.querySelector("#kme-learning-navigator-status-text").textContent;
+  });
+  assert.equal(stoppedStatus, "已停止");
+  await progressPage.close();
+
   // A loading page must not let the platform-control scanner click the helper itself.
   const loadingPage = await context.newPage();
   await loadingPage.goto("https://pc.kmelearning.com/loading");
