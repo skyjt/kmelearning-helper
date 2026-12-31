@@ -4,7 +4,7 @@
 
 **把「点开 → 等播完 → 返回 → 下一门」的机械重复交给浏览器，把时间还给你。**
 
-[![版本](https://img.shields.io/badge/版本-v2.14.0-1f6feb)](https://github.com/skyjt/kmelearning-helper/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.14.1-1f6feb)](https://github.com/skyjt/kmelearning-helper/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Chrome MV3](https://img.shields.io/badge/Chrome-MV3-4285F4?logo=googlechrome&logoColor=white)](https://github.com/skyjt/kmelearning-helper/releases/latest)
 [![油猴脚本](https://img.shields.io/badge/Tampermonkey-支持-00485B?logo=tampermonkey&logoColor=white)](https://raw.githubusercontent.com/skyjt/kmelearning-helper/main/userscript/kme-learning-helper.user.js)
@@ -90,7 +90,9 @@ ZIP 不能直接加载，必须先解压。更新时下载新包解压替换原�
 1. 登录 `pc.kmelearning.com`，回到首页，助手会自动展开并列出待学项目。
 2. 列表没有及时更新时，点「待学项目」右侧的 **刷新**。
 3. 点击准备学习的项目，在提示中点 **确认开始**。
-4. 保持标签页打开——助手会按「播完 → 校验学习时长 → 测验或跳过 → 下一门」的顺序往下学。
+4. 保持学习页可见。助手会按「播完 → 校验学习时长 → 测验或跳过 → 下一门」的顺序往下学。
+
+切换标签页时，部分课程会暂停视频。开启自动学习和自动播放后，标签标题会在暂停时显示“视频已暂停”，切回学习页即可从原进度续播。
 
 也可以直接进入某个课程目录页，再点 **开始自动学习**，使用目录学习方式。
 
@@ -121,7 +123,7 @@ ZIP 不能直接加载，必须先解压。更新时下载新包解压替换原�
 | 🤖 | **AI 自动答题** | 可配置 OpenAI-compatible 模型，提取单选、多选和判断题，自动填写并提交 |
 | 🔄 | **通过后续学** | 测验通过后自动进入下一项；模型分析支持 0-3 次失败重试 |
 | ⏭️ | **跳过做题页** | 不使用 AI 时，自动跳过考试、测验、问卷、作业 |
-| 🏷️ | **标签页进度提示** | 自动学习时标签页标题实时显示「自动学习中 + 课程进度」，不用点开页面 |
+| 🏷️ | **标签页进度提示** | 标签标题显示课程进度，后台视频暂停时显示“视频已暂停” |
 | ⏩ | **自动选择倍速** | 切换小节时重新检测，支持 2x 的视频优先用 2x，其他视频用 1x |
 
 ### 设置项
@@ -192,10 +194,11 @@ ZIP 不能直接加载，必须先解压。更新时下载新包解压替换原�
 
 ## 最近更新
 
-最近一次更新（**v2.14.0**）新增逐节倍速检测。助手按播放器提供的选项和平台的观看要求选择 2x 或 1x，核对总时长时优先使用每节的实际要求。
+最近一次更新（**v2.14.1**）修复了后台视频暂停后反复重试的问题。助手会提示暂停，切回学习页后自动续播。
 
 | 版本 | 主要变化 |
 | --- | --- |
+| **v2.14.1** | 视频在后台暂停时显示提示，切回学习页后从原进度续播 |
 | **v2.14.0** | 按小节自动选择平台开放的 2x，显示实际速率并按小节观看要求核对时长 |
 | **v2.13.3** | 修复新版进度卡导致的提前切换、小节数偏多和结束后误点时长栏 |
 | **v2.13.2** | 修复分章节课程的小节识别、计数与自动切换 |

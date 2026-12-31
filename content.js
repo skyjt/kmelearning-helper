@@ -29,6 +29,7 @@
   const AI_QUIZ_FAILURE_STABILITY_MS = 2500;
   const STORAGE_OPERATION_TIMEOUT_MS = 3000;
   const MEDIA_PLAY_TIMEOUT_MS = 5000;
+  const HIDDEN_VIDEO_STATUS = "视频已暂停，切回学习标签页后自动续播";
   const DEFAULTS = {
     running: false,
     autoPlay: true,
@@ -259,6 +260,11 @@
           return;
         }
         if (now() - startedAt >= timeoutMs) {
+          if (document.hidden) {
+            // A delayed background play request can still start when the tab is shown.
+            reject(mediaPlayGuardError("KmeMediaTimeoutError", "等待播放器恢复"));
+            return;
+          }
           try {
             video.pause();
           } catch {
@@ -1289,6 +1295,30 @@
     return br.width * br.height - ar.width * ar.height;
   })[0] || null);
 
+  // KME may pause a hidden video and immediately reject every attempt to resume
+  // it. A visible tab can still play while another window has keyboard focus.
+  function waitingForVisibility(video) {
+    return document.hidden && state.settings.running && state.settings.autoPlay &&
+      video?.isConnected && video.paused && !video.ended;
+  }
+
+  function showHiddenPause(video) {
+    if (!waitingForVisibility(video) || video !== primaryVideo()) return false;
+    if (state.status !== HIDDEN_VIDEO_STATUS) setStatus(HIDDEN_VIDEO_STATUS);
+    return true;
+  }
+
+  function onVisibilityChange() {
+    invalidateScans();
+    if (!state.settings.running || !state.settings.autoPlay) return;
+    const video = primaryVideo();
+    if (showHiddenPause(video) || document.hidden) return;
+    if (state.status === HIDDEN_VIDEO_STATUS) setStatus("学习页已显示，正在检查播放进度");
+    // Go through the normal course checks and action lock, even if the player
+    // was replaced while hidden or the lesson finished in the meantime.
+    if (video?.paused && !video.ended) tick("visible");
+  }
+
   const videoSpeeds = new WeakMap();
   const rateLabel = (video) => `${Number(video.playbackRate.toFixed(2))}x`;
 
@@ -1348,7 +1378,7 @@
   }
 
   function applySpeed(video) {
-    if (!state.settings.running || !video?.isConnected || video !== primaryVideo()) return;
+    if (!state.settings.running || !video?.isConnected || video !== primaryVideo() || waitingForVisibility(video)) return;
     const session = speedSession(video);
     try {
       const progress = lessonProgress();
@@ -1388,6 +1418,7 @@
     state.videos.add(video);
     applySpeed(video);
     video.addEventListener("loadstart", () => videoSpeeds.delete(video));
+    video.addEventListener("pause", () => showHiddenPause(video));
 
     video.addEventListener("ratechange", () => {
       if (!state.settings.running) return;
@@ -1395,7 +1426,7 @@
     });
 
     video.addEventListener("play", () => {
-      if (!state.settings.running || !video.isConnected) return;
+      if (!state.settings.running || !video.isConnected || showHiddenPause(video)) return;
       applySpeed(video);
       const duration = Number.isFinite(video.duration) ? Math.round(video.duration) : 0;
       state.lastVideoState = `视频播放中，${rateLabel(video)}` + (duration ? `，约 ${duration} 秒` : "");
@@ -1412,27 +1443,32 @@
   async function tryAutoPlay() {
     if (!state.settings.running || !state.settings.autoPlay) return false;
     const video = primaryVideo();
-    if (!video || video.ended) return false;
+    if (!video || video.ended || showHiddenPause(video)) return false;
     applySpeed(video);
     if (!video.paused) return true;
 
     try {
       await playVideoWithGuard(video);
+      if (!state.settings.running || showHiddenPause(video)) return false;
       setStatus(`已自动播放，当前 ${rateLabel(video)}`);
       return true;
     } catch (error) {
+      if (!state.settings.running || showHiddenPause(video)) return false;
       if (error?.name === "KmeMediaStaleError") {
         setStatus("播放器已切换，正在重新识别当前学习页面");
         scheduleCurrentPageCheck();
         return false;
       }
+      if (document.hidden || error?.name === "AbortError") return false;
       if (error?.name !== "KmeMediaTimeoutError") {
         try {
           video.muted = true;
           await playVideoWithGuard(video);
+          if (!state.settings.running || showHiddenPause(video)) return false;
           setStatus(`已静音自动播放，当前 ${rateLabel(video)}`);
           return true;
         } catch (mutedError) {
+          if (!state.settings.running || showHiddenPause(video) || document.hidden) return false;
           if (mutedError?.name === "KmeMediaStaleError") {
             setStatus("播放器已切换，正在重新识别当前学习页面");
             scheduleCurrentPageCheck();
@@ -1441,6 +1477,7 @@
           // Fall through to the player's own controls.
         }
       }
+      if (!video.paused || video.ended) return false;
       const play = [...document.querySelectorAll(".prism-big-play-btn, .prism-play-btn, button, [role='button']")]
         .find((el) => visible(el) && (/播放|开始|play/i.test(textOf(el)) || /play/i.test(String(el.className || ""))));
       if (play) return clickElement(play, "已点击播放按钮");
@@ -2001,6 +2038,7 @@
     liveVideos.forEach(bindVideo);
     const video = primaryVideo();
     if (video) {
+      if (showHiddenPause(video)) return false;
       useSupplementSpeed(video);
       const duration = Number.isFinite(video.duration) ? Number(video.duration) : 0;
       if (!video.paused && !video.ended) {
@@ -2016,6 +2054,7 @@
         setStatus(`${message}，已重播当前视频`);
         return true;
       } catch (error) {
+        if (!state.settings.running || showHiddenPause(video) || document.hidden) return false;
         if (error?.name === "KmeMediaStaleError") {
           setStatus("播放器已切换，正在重新识别当前学习页面");
           scheduleCurrentPageCheck();
@@ -2113,6 +2152,7 @@
 
   async function recoverUnconfirmedEnd(video) {
     if (!state.settings.recoverOnUnconfirmedEnd || !video) return false;
+    if (showHiddenPause(video)) return false;
     if (!video.isConnected || !Number.isFinite(video.duration) || video.duration <= 0) {
       setStatus("播放器已切换或失效，正在重新识别当前学习页面");
       scheduleCurrentPageCheck("stale-video-recovery");
@@ -2139,6 +2179,7 @@
       setStatus("视频结束但未完成，已按 1x 重播补足平台学习时长");
       return true;
     } catch (error) {
+      if (!state.settings.running || showHiddenPause(video) || document.hidden) return false;
       if (error?.name === "KmeMediaStaleError") {
         setStatus("播放器已切换，正在重新识别当前学习页面");
         scheduleCurrentPageCheck("stale-video-recovery");
@@ -2220,6 +2261,7 @@
       return;
     }
 
+    if (showHiddenPause(primaryVideo())) return;
     if (currentContentComplete()) {
       const next = nextContentItem();
       if (next) {
@@ -2246,6 +2288,7 @@
     const video = primaryVideo();
     if (video) {
       await tryAutoPlay();
+      if (!state.settings.running || showHiddenPause(video)) return;
       if (currentContentComplete()) return;
       if (video.ended || (Number.isFinite(video.duration) && video.duration > 0 && video.currentTime >= video.duration - 1)) {
         const videoKey = `${location.href}::${Math.round(video.duration || 0)}`;
@@ -2259,7 +2302,7 @@
         return;
       }
       if (video.paused) {
-        setStatus("视频尚未开始，正在重试自动播放");
+        setStatus(state.settings.autoPlay ? "视频尚未开始，正在重试自动播放" : "自动播放已关闭，请手动播放视频");
         return;
       }
       const progress = Number.isFinite(video.duration) && video.duration > 0
@@ -2600,9 +2643,10 @@
     }
 
     const progress = currentLearningProgress();
+    const activity = document.hidden && waitingForVisibility(primaryVideo()) ? "视频已暂停" : "自动学习中";
     const label = progress.total
-      ? `【自动学习中 ${progress.completed}/${progress.total}·${progress.percent}%】`
-      : "【自动学习中】";
+      ? `【${activity} ${progress.completed}/${progress.total}·${progress.percent}%】`
+      : `【${activity}】`;
     const next = `${label}${state.titleBase}`;
     if (current !== next) document.title = next;
     state.titleOverride = next;
@@ -3426,6 +3470,8 @@
       }
     });
     window.addEventListener("resize", resizeSettingsFace);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pageshow", onVisibilityChange);
     videos().forEach(bindVideo);
 
     const observer = new MutationObserver(scheduleTick);

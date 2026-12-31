@@ -923,6 +923,89 @@ try {
   assert.equal(stoppedStatus, "已停止");
   await progressPage.close();
 
+  // A visible page may lose keyboard focus. KME pauses only after the tab is hidden.
+  const backgroundPage = await context.newPage();
+  await backgroundPage.goto("https://pc.kmelearning.com/jsncxyslhs/home/training/study/mock");
+  await backgroundPage.evaluate(() => {
+    document.body.innerHTML = `
+      <div class="wmy-video"><div class="prism-player">
+        <video></video><div class="prism-setting-speed">倍速</div>
+        <div class="prism-speed-selector"><ul class="selector-list"><li>2x</li></ul></div>
+      </div></div>
+      <aside class="course-main-sidebar">
+        <div class="lesson-item active">当前视频 00:05:00</div>
+        <div class="lesson-item">下一节 00:03:00</div>
+      </aside>`;
+    const video = document.querySelector("video");
+    Object.defineProperties(video, {
+      duration: { value: 300 }, currentTime: { value: 120, writable: true },
+      paused: { value: false, writable: true }, readyState: { value: 4 }
+    });
+    document.querySelector("li").onclick = () => { video.playbackRate = 2; };
+    window.__mediaActions = [];
+    video.pause = () => {
+      window.__mediaActions.push("pause");
+      video.paused = true;
+      video.dispatchEvent(new Event("pause"));
+    };
+    video.play = async () => {
+      window.__mediaActions.push("play");
+      video.paused = false;
+      video.dispatchEvent(new Event("play"));
+      video.dispatchEvent(new Event("playing"));
+    };
+    document.querySelector("aside").onclick = () => window.__mediaActions.push("advance");
+    window.__setHidden = hidden => {
+      Object.defineProperties(document, {
+        hidden: { configurable: true, value: hidden },
+        visibilityState: { configurable: true, value: hidden ? "hidden" : "visible" }
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+  });
+  await injectHelper(backgroundPage);
+  await backgroundPage.waitForSelector("#kme-learning-navigator");
+  await backgroundPage.evaluate(() => window.__kmeLearningNavigator.start());
+  await backgroundPage.waitForFunction(() => document.querySelector("video").playbackRate === 2);
+  await backgroundPage.evaluate(async () => {
+    window.dispatchEvent(new Event("blur"));
+    await window.__kmeLearningNavigator.tick("blur-only");
+    window.__setHidden(true);
+    await window.__kmeLearningNavigator.tick("still-playing");
+  });
+  assert.deepEqual(await backgroundPage.evaluate(() => window.__mediaActions), [],
+    "a blur or visibility change alone must not pause a playing video");
+  await backgroundPage.evaluate(async () => {
+    document.querySelector("video").pause();
+    await window.__kmeLearningNavigator.tick("hidden-pause");
+    await window.__kmeLearningNavigator.tick("hidden-retry");
+  });
+  const mediaStatus = backgroundPage.locator("#kme-learning-navigator-status-text");
+  await backgroundPage.waitForFunction(() => document.title.includes("已暂停"), undefined, { timeout: 1500 });
+  assert.match(await mediaStatus.textContent(), /已暂停/);
+  assert.deepEqual(await backgroundPage.evaluate(() => window.__mediaActions), ["pause"]);
+  assert.equal(await backgroundPage.locator("video").evaluate(v => v.playbackRate), 2);
+  await backgroundPage.evaluate(() => {
+    window.__setHidden(false);
+    window.dispatchEvent(new Event("focus"));
+  });
+  await backgroundPage.waitForFunction(() => !document.querySelector("video").paused, undefined, { timeout: 1500 });
+  await backgroundPage.evaluate(() => window.__kmeLearningNavigator.tick("resumed"));
+  assert.doesNotMatch(await backgroundPage.title(), /已暂停/);
+  assert.deepEqual(await backgroundPage.locator("video").evaluate(v => [v.currentTime, v.playbackRate]), [120, 2]);
+  await backgroundPage.evaluate(async () => {
+    window.__setHidden(true);
+    document.querySelector("video").pause();
+    await window.__kmeLearningNavigator.stop();
+    window.__setHidden(false);
+    window.dispatchEvent(new Event("focus"));
+    await window.__kmeLearningNavigator.tick("stopped");
+  });
+  assert.equal(await mediaStatus.textContent(), "已停止");
+  assert.deepEqual(await backgroundPage.evaluate(() => window.__mediaActions), ["pause", "play", "pause"],
+    "resume exactly once on return and never after an explicit stop");
+  await backgroundPage.close();
+
   // KME reuses the video node, but builds its speed choices only when settings opens.
   const speedPage = await context.newPage();
   await speedPage.goto("https://pc.kmelearning.com/jsncxyslhs/home/training/study/mock");
